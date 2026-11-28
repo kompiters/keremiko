@@ -2,10 +2,22 @@
 <html lang="tr">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="theme-color" content="#0b0b14">
+<meta name="application-name" content="Kontra Keremiko">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Kontra Keremiko">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>Kontra Keremiko</title>
+<link id="ico" rel="icon" type="image/png" href="data:,">
+<link id="ico2" rel="apple-touch-icon" href="data:,">
 <style>
-  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #0b0b14; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #0b0b14;
+    position: fixed; left: 0; top: 0; overscroll-behavior: none; touch-action: none;
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;
+  }
   canvas {
     position: absolute; left: 0; top: 0; display: block; touch-action: none;
     image-rendering: -moz-crisp-edges; image-rendering: crisp-edges; image-rendering: pixelated;
@@ -44,6 +56,8 @@ const ZOMBIE_SCORE = 10;
 const COMBO_TIME = 2.2;                // art arda öldürme için süre (sn); sayaç yalnızca görsel, puanı değiştirmez
 const ACCEL = 520, FRICTION = 640;     // oyuncunun hızlanması / yavaşlaması (piksel/sn²); azami hız aynı
 const FLASH_TIME = 0.16;               // çarpma parlaması
+const SHIELD_TIME = 10, SHIELD_CD = 25;   // Kalkan 10 sn sürer; bitince 25 sn sonra tekrar hazır olur (oyun başında hazır)
+const SHIELD_SPREAD = 0.26;               // 3'lü atışta yan mermilerin açısı (yaklaşık 15 derece)
 
 /* ---------- Küçük yardımcılar ---------- */
 const clamp = (v, a, b) => (v < a ? a : (v > b ? b : v));
@@ -167,7 +181,14 @@ const Snd = (function () {
     init: init,
     isMuted: function () { return muted; },
     toggle: function () { muted = !muted; if (master) master.gain.value = muted ? 0 : 0.35; },
-    shoot: function () { tone(900, 240, 0.08, 'square', 0.09); },
+    shoot: function (sh) {
+      if (sh) { tone(1100, 320, 0.09, 'square', 0.08); tone(1650, 480, 0.06, 'triangle', 0.05); }    // Kalkan'lı silah daha tiz
+      else tone(900, 240, 0.08, 'square', 0.09);
+    },
+    shield: function () { [330, 440, 660, 880].forEach(function (f, i) { tone(f, f * 1.08, 0.09, 'square', 0.1, i * 0.05); }); noise(0.35, 0.18, 3000); },
+    shieldEnd: function () { tone(660, 330, 0.18, 'square', 0.1); tone(330, 165, 0.2, 'square', 0.08, 0.12); },
+    zing: function () { tone(1400, 900, 0.05, 'square', 0.06); },
+    deny: function () { tone(160, 110, 0.1, 'square', 0.1); },
     pop: function () { noise(0.22, 0.45, 2600); tone(300, 50, 0.2, 'square', 0.16); tone(600, 140, 0.1, 'sawtooth', 0.08); },
     combo: function (c) { const f = 520 * Math.pow(1.1225, Math.min(c, 10) - 2); tone(f, f * 1.5, 0.09, 'square', 0.09, 0.04); },     // kombo büyüdükçe tiz
     hurt: function () { tone(320, 70, 0.35, 'sawtooth', 0.26); noise(0.3, 0.35, 1600); },
@@ -762,6 +783,11 @@ let hoverBtn = false;
 const keys = Object.create(null);
 const player = { x: 0, y: 0, hw: 4, hh: 3, fx: 0, fy: 1, dir: 'down', anim: 0, moving: false, inv: 0, fire: 0, vx: 0, vy: 0, lx: 0, ly: 0 };
 const zombies = [], bullets = [];
+const shield = { active: false, t: 0, cd: 0 };     // Kalkan: kalan süre ve bekleme
+let paused = false, lastZing = 0;
+let touchMode = !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);   // dokunmatik ekran mı?
+const joy = { active: false, id: -1, ox: 0, oy: 0, x: 0, y: 0, ix: 0, iy: 0 };           // yüzen joystick
+const UI = { r: 20, sx: 0, sy: 0, bs: 18, joyR: 23, pause: { x: 0, y: 0, w: 0, h: 0 }, snd: { x: 0, y: 0, w: 0, h: 0 } };   // ekrandaki düğmelerin yerleri
 const parts = [], pops = [];        // efektler: parçacıklar ve uçan puan yazıları
 let shakeT = 0, shakeMax = 0.2, shakeAmp = 0, flashT = 0, hitStop = 0;   // titreme, parlama ve çarpma anında kısa "donma"
 let combo = 0, comboT = 0, comboBump = 0;                                // kombo sayacı
@@ -770,6 +796,7 @@ function resetGame() {
   player.x = hqInfo.startX; player.y = hqInfo.startY;
   player.fx = 0; player.fy = 1; player.dir = 'down'; player.anim = 0; player.moving = false; player.inv = 0; player.fire = 0.25;
   player.vx = 0; player.vy = 0; player.lx = 0; player.ly = 0;
+  shield.active = false; shield.t = 0; shield.cd = 0; paused = false;
   zombies.length = 0; bullets.length = 0; parts.length = 0; pops.length = 0;
   shakeT = 0; flashT = 0; hitStop = 0; combo = 0; comboT = 0; comboBump = 0;
   score = 0; lives = START_LIVES; spawnT = 1.0;
@@ -938,12 +965,25 @@ function updateFx(dt) {
 }
 
 /* ---------- Oyun mantığı ---------- */
+function vib(ms) { if (touchMode && navigator.vibrate && (!navigator.userActivation || navigator.userActivation.hasBeenActive)) { try { navigator.vibrate(ms); } catch (e) { /* titreşim yoksa sessizce geç */ } } }
 function shoot() {
   let ox = player.fx * 7, oy = player.fy * 7;
   if (player.dir === 'down' || player.dir === 'up') ox += 3;
-  bullets.push({ x: player.x + ox, y: player.y + oy, vx: player.fx * BULLET_SPEED, vy: player.fy * BULLET_SPEED, life: BULLET_LIFE });
-  flashDot(player.x + ox, player.y + oy - 4, 3, 0.06, '#fff4a0');       // namlu ateşi
-  Snd.shoot();
+  const base = Math.atan2(player.fy, player.fx);
+  const angs = shield.active ? [-SHIELD_SPREAD, 0, SHIELD_SPREAD] : [0];            // Kalkan açıkken 3'lü yelpaze atış
+  for (const a of angs) {
+    const dx = a === 0 ? player.fx : Math.cos(base + a), dy = a === 0 ? player.fy : Math.sin(base + a);
+    bullets.push({ x: player.x + ox, y: player.y + oy, vx: dx * BULLET_SPEED, vy: dy * BULLET_SPEED, life: BULLET_LIFE, c: shield.active ? '#7af0ff' : '#ffe040' });
+  }
+  flashDot(player.x + ox, player.y + oy - 4, shield.active ? 5 : 3, 0.06, shield.active ? '#c8faff' : '#fff4a0');       // namlu ateşi
+  Snd.shoot(shield.active);
+}
+function activateShield() {                         // Kalkan: 10 sn dokunulmaz + 3'lü atış, sonra 25 sn bekleme
+  if (state !== 'play' || paused) return;
+  if (shield.active || shield.cd > 0) { Snd.deny(); return; }
+  shield.active = true; shield.t = SHIELD_TIME;
+  burst(player.x, player.y - 5, 16, ['#7af0ff', '#ffffff', '#5aa0ff'], 90, 0.5, 2);
+  addShake(2, 0.1); Snd.shield(); vib(25);
 }
 function spawnZombie() {
   for (let a = 0; a < 14; a++) {
@@ -973,13 +1013,18 @@ function hurtPlayer() {
   combo = 0; comboT = 0;                          // vurulunca kombo biter
   addShake(5, 0.2); flashT = FLASH_TIME; hitStop = 0.1;       // kısa ve sert sarsıntı, çok kısa donma, parlama
   burst(player.x, player.y - 5, 10, ['#e8301c', '#f2b080', '#ffffff'], 70, 0.4, 2);
-  Snd.hurt();
-  if (lives <= 0) { lives = 0; state = 'over'; overT = 0; addShake(7, 0.35); hitStop = 0.2; Snd.over(); }
+  Snd.hurt(); vib(40);
+  if (lives <= 0) { lives = 0; state = 'over'; overT = 0; addShake(7, 0.35); hitStop = 0.2; Snd.over(); vib(160); }
 }
 function updatePlay(dt) {
   /* oyuncu */
   buildFlow();
-  const ix = (keys.right ? 1 : 0) - (keys.left ? 1 : 0), iy = (keys.down ? 1 : 0) - (keys.up ? 1 : 0);
+  if (shield.active) {                                                               // Kalkan süresi
+    shield.t -= dt;
+    if (shield.t <= 0) { shield.active = false; shield.cd = SHIELD_CD; Snd.shieldEnd(); }
+  } else if (shield.cd > 0) shield.cd -= dt;
+  let ix = (keys.right ? 1 : 0) - (keys.left ? 1 : 0), iy = (keys.down ? 1 : 0) - (keys.up ? 1 : 0);
+  if (joy.active && (joy.ix || joy.iy)) { ix = joy.ix; iy = joy.iy; }                // dokunmatik joystick (her açıya)
   let tvx = 0, tvy = 0, rate = FRICTION;
   if (ix || iy) {
     const l = Math.hypot(ix, iy), nx = ix / l, ny = iy / l;
@@ -1064,16 +1109,27 @@ function updatePlay(dt) {
     }
   }
 
-  /* zombi dokunursa can gider */
-  if (player.inv <= 0) {
+  /* Kalkan açıkken zombi değse can gitmez, zombi geri itilir; yoksa dokunursa can gider */
+  if (shield.active) {
+    for (const z of zombies) {
+      if (z.rise > 0) continue;
+      const dx = z.x - player.x, dy = z.y - player.y, d = Math.hypot(dx, dy) || 1;
+      if (d < 15) {
+        tryMove(z, dx / d * (16 - d), dy / d * (16 - d));
+        if (time - lastZing > 0.15) { lastZing = time; Snd.zing(); sparkAt(player.x + dx / d * 11, player.y + dy / d * 9 + 4); }
+      }
+    }
+  } else if (player.inv <= 0) {
     for (const z of zombies) {
       if (z.rise > 0) continue;
       if (Math.hypot(z.x - player.x, (z.y - player.y) * 1.1) < 9) { hurtPlayer(); break; }
     }
   }
 }
+function needRotate() { return touchMode && H > W; }       // telefon dikeyse "yatır" ekranı çıkar, oyun durur
 function update(dt) {
   time += dt;
+  if (paused || needRotate()) return;
   if (shakeT > 0) shakeT -= dt;                    // titreme ve parlama donma sırasında da akar
   if (flashT > 0) flashT -= dt;
   if (hitStop > 0) { hitStop -= dt; if (state === 'over') overT += dt; return; }      // çarpma anında oyun bir an donar
@@ -1114,6 +1170,99 @@ function drawCombo() {                                      // art arda öldürm
   ctx.fillStyle = '#000000'; ctx.fillRect(7, by, bw + 2, 4);
   ctx.fillStyle = col; ctx.fillRect(8, by + 1, Math.min(bw, fill), 2);
 }
+/* ---------- Dokunmatik ekran düğmeleri (piksel çizim) ---------- */
+function pxDisc(cx, cy, r, col) {
+  ctx.fillStyle = col;
+  for (let dy = -r; dy <= r; dy++) { const w = Math.floor(Math.sqrt(r * r - dy * dy + 0.5)); ctx.fillRect(cx - w, cy + dy, w * 2 + 1, 1); }
+}
+function pxRing(cx, cy, r, th, col) {
+  ctx.fillStyle = col;
+  const ri = r - th;
+  for (let dy = -r; dy <= r; dy++) {
+    const w = Math.floor(Math.sqrt(r * r - dy * dy + 0.5));
+    if (Math.abs(dy) > ri) { ctx.fillRect(cx - w, cy + dy, w * 2 + 1, 1); continue; }
+    const wi = Math.floor(Math.sqrt(ri * ri - dy * dy + 0.5));
+    ctx.fillRect(cx - w, cy + dy, w - wi, 1); ctx.fillRect(cx + wi + 1, cy + dy, w - wi, 1);
+  }
+}
+const SHIELD_ICON = ['ooooooooooo', 'obbbbobbbbo', 'obbbbobbbbo', 'obbbbobbbbo', 'ooooooooooo', 'obbbbobbbbo', 'obbbbobbbbo',
+  '.obbbobbbo.', '.obbbobbbo.', '..obbobbo..', '...obbbo...', '....ooo....'];
+const ICON_SND = ['...#....', '..##.#..', '####..#.', '####..#.', '..##.#..', '...#....'];
+const ICON_MUTE = ['...#....', '..##.x.x', '####..x.', '####.x.x', '..##....', '...#....'];
+const ICON_PAUSE = ['##..##', '##..##', '##..##', '##..##', '##..##', '##..##', '##..##'];
+const ICON_PLAY = ['#....', '##...', '###..', '####.', '###..', '##...', '#....'];
+function drawJoystick() {                           // parmağın bastığı yerde belirir; boştayken soluk bir ipucu görünür
+  const R = UI.joyR, ox = joy.active ? joy.ox : R + 18, oy = joy.active ? joy.oy : H - R - 18;
+  ctx.globalAlpha = joy.active ? 0.45 : 0.18;
+  pxDisc(ox, oy, R, '#10182a'); pxRing(ox, oy, R, 2, '#ffffff');
+  ctx.globalAlpha = joy.active ? 0.8 : 0.28;
+  const kr = Math.max(5, Math.round(R * 0.42)), kx = joy.active ? joy.x : ox, ky = joy.active ? joy.y : oy;
+  pxDisc(kx, ky, kr, '#ffffff'); pxRing(kx, ky, kr, 1, '#8aa0c8');
+  ctx.globalAlpha = 1;
+}
+function drawShieldButton() {                       // sağ alttaki büyük yuvarlak Kalkan düğmesi
+  const r = UI.r, cx = UI.sx, cy = UI.sy;
+  const ready = !shield.active && shield.cd <= 0;
+  const frac = shield.active ? shield.t / SHIELD_TIME : (ready ? 1 : 1 - shield.cd / SHIELD_CD);
+  const dim = shield.active ? '#6a5010' : '#262a3c', lit = shield.active ? '#ffd23c' : '#3a78f0';
+  pxDisc(cx, cy, r + 2, '#000000');
+  const top = cy + r - Math.round(2 * r * frac);                 // alttan yukarı dolar (bekleme), açıkken yukarıdan boşalır
+  for (let dy = -r; dy <= r; dy++) {
+    const w = Math.floor(Math.sqrt(r * r - dy * dy + 0.5));
+    ctx.fillStyle = (cy + dy >= top) ? lit : dim;
+    ctx.fillRect(cx - w, cy + dy, w * 2 + 1, 1);
+  }
+  pxRing(cx, cy, r, 2, ready ? (Math.floor(time * 4) % 2 ? '#ffffff' : '#9ac0ff') : '#8a8aa0');
+  if (!ready && !shield.active) {
+    const n = String(Math.ceil(shield.cd)), s = r >= 18 ? 2 : 1;
+    drawText(ctx, n, Math.round(cx - textW(n, s) / 2), cy - Math.round(3.5 * s), s, '#ffffff', '#000000');
+  } else {
+    const s = r >= 20 ? 2 : 1;
+    bmp(ctx, SHIELD_ICON, cx - Math.floor(11 * s / 2), cy - 6 * s, s, { o: '#ffffff', b: shield.active ? '#9a5a08' : '#1a3a90' });
+  }
+}
+function drawSmallBtn(rc, icon) {
+  ctx.fillStyle = '#000000'; ctx.fillRect(rc.x - 1, rc.y - 1, rc.w + 2, rc.h + 2);
+  ctx.fillStyle = '#2a3048'; ctx.fillRect(rc.x, rc.y, rc.w, rc.h);
+  ctx.fillStyle = '#4a5478'; ctx.fillRect(rc.x, rc.y, rc.w, 1); ctx.fillRect(rc.x, rc.y, 1, rc.h);
+  ctx.fillStyle = '#161a2a'; ctx.fillRect(rc.x, rc.y + rc.h - 1, rc.w, 1); ctx.fillRect(rc.x + rc.w - 1, rc.y, 1, rc.h);
+  const s = rc.w >= 20 ? 2 : 1, w = icon[0].length, h = icon.length;
+  bmp(ctx, icon, rc.x + Math.floor((rc.w - w * s) / 2), rc.y + Math.floor((rc.h - h * s) / 2), s, { '#': '#ffffff', 'x': '#ff5050' });
+}
+function drawSoundBtn() { drawSmallBtn(UI.snd, Snd.isMuted() ? ICON_MUTE : ICON_SND); }
+function drawTouchUI() {                            // oyun sırasında: joystick, Kalkan, ses ve duraklat
+  drawJoystick();
+  drawShieldButton();
+  drawSoundBtn();
+  drawSmallBtn(UI.pause, paused ? ICON_PLAY : ICON_PAUSE);
+}
+function drawShieldHint() {                         // bilgisayarda: sağ altta Kalkan göstergesi
+  let txt, col, frac, lit = '#3a78f0';
+  if (shield.active) { txt = 'KALKAN ' + Math.ceil(shield.t) + 'S'; col = '#ffd23c'; frac = shield.t / SHIELD_TIME; lit = '#ffd23c'; }
+  else if (shield.cd > 0) { txt = 'KALKAN ' + Math.ceil(shield.cd) + 'S'; col = '#8a8aa0'; frac = 1 - shield.cd / SHIELD_CD; }
+  else { txt = 'BOŞLUK: KALKAN'; col = Math.floor(time * 3) % 2 ? '#7af0ff' : '#ffffff'; frac = 1; }
+  const bw = textW(trUpper('BOŞLUK: KALKAN'), 1), x = W - 8 - bw, y = H - 20;
+  drawText(ctx, txt, W - 8 - textW(trUpper(txt), 1), y, 1, col, '#000000');
+  ctx.fillStyle = '#000000'; ctx.fillRect(x - 1, y + 9, bw + 2, 5);
+  ctx.fillStyle = '#262a3c'; ctx.fillRect(x, y + 10, bw, 3);
+  ctx.fillStyle = lit; ctx.fillRect(x, y + 10, Math.round(bw * frac), 3);
+}
+function drawPause() {
+  overlay('rgba(8,8,24,0.6)');
+  ctext('DURAKLADI', Math.round(H / 2 - 16), 3, '#ffd23c', '#a82000');
+  ctext(touchMode ? 'DEVAM ETMEK İÇİN DOKUN' : 'DEVAM ETMEK İÇİN P TUŞU', Math.round(H / 2 + 12), 1, '#e0e0f0', '#000000');
+}
+function drawRotate() {                             // telefon dikeyken: "Telefonu yatır" ekranı
+  ctx.fillStyle = '#0b0b14'; ctx.fillRect(0, 0, W, H);
+  const cx = Math.round(W / 2), cy = Math.round(H / 2), land = Math.floor(time * 1.4) % 2 === 1;
+  const pw = land ? 28 : 16, ph = land ? 16 : 28, px0 = cx - Math.floor(pw / 2), py0 = cy - 44 - Math.floor(ph / 2);
+  ctx.fillStyle = '#ffffff'; ctx.fillRect(px0, py0, pw, ph);
+  ctx.fillStyle = '#2a6ae8'; ctx.fillRect(px0 + 2, py0 + 2, pw - 4, ph - 4);
+  ctx.fillStyle = '#ffffff'; if (land) ctx.fillRect(px0 + pw - 2, py0 + 6, 1, 4); else ctx.fillRect(px0 + 6, py0 + 1, 4, 1);
+  const s = clamp(Math.floor((W - 16) / 84), 1, 3);
+  ctext('TELEFONU YATIR', cy - 4, s, '#ffd23c', '#a82000');
+  ctext('OYUN YATAY OYNANIR', cy + 7 * s + 4, 1, '#e0e0f0', '#000000');
+}
 function drawShadow(x, y) { ctx.fillStyle = 'rgba(0,0,0,0.32)'; ctx.fillRect(x - 5, y + 1, 10, 3); }
 function drawLean(img, x, y, lx, ly) {            // sprite'ı piksel şeritlere bölüp kaydırarak eğer (8 bit usulü)
   const hx = Math.round(lx * 2), mx = Math.round(lx), hy = ly > 0.45 ? 1 : (ly < -0.45 ? -1 : 0);
@@ -1129,6 +1278,16 @@ function drawPlayer() {
   const f = player.moving ? [0, 1, 0, 2][Math.floor(player.anim * 8) % 4] : 0;
   drawShadow(x, y);
   drawLean(SPR_PLAYER[player.dir][f], x - 8, y - 12, player.lx, player.ly);
+  if (shield.active) drawShieldRing(x, y);
+}
+function drawShieldRing(x, y) {                     // karakterin etrafında dönen kalkan çemberi
+  if (shield.t < 2 && Math.floor(time * 8) % 2 === 0) return;      // süresi bitmeye yakın yanıp söner
+  const n = 18, ph = time * 2.2;
+  for (let i = 0; i < n; i++) {
+    const a = i / n * Math.PI * 2 + ph;
+    ctx.fillStyle = i % 2 ? '#ffffff' : '#7af0ff';
+    ctx.fillRect(Math.round(x + Math.cos(a) * 12) - 1, Math.round(y - 4 + Math.sin(a) * 10) - 1, 2, 2);
+  }
 }
 function drawZombie(z) {
   const x = Math.round(z.x) - camX, y = Math.round(z.y) - camY;
@@ -1148,7 +1307,7 @@ function drawCar(c) {
 }
 function drawBullet(b) {
   const x = Math.round(b.x) - camX, y = Math.round(b.y) - 4 - camY;
-  ctx.fillStyle = '#ffe040'; ctx.fillRect(x, y - 1, 1, 3); ctx.fillRect(x - 1, y, 3, 1);
+  ctx.fillStyle = b.c || '#ffe040'; ctx.fillRect(x, y - 1, 1, 3); ctx.fillRect(x - 1, y, 3, 1);
   ctx.fillStyle = '#ffffff'; ctx.fillRect(x, y, 1, 1);
 }
 function drawDrift(img, alpha, sx, sy, par) {              // katmanı ekranı kaplayacak şekilde döşer
@@ -1215,8 +1374,14 @@ function drawMenu() {
   const tw = textW(trUpper(m.label), m.bs);
   drawText(ctx, m.label, Math.round(m.bx + (m.bw - tw) / 2), m.by + 7, m.bs, '#ffffff', '#5a0e04');
   const hy = m.by + m.bh + 10;
-  ctext('WASD YA DA OK TUŞLARI İLE YÜRÜ', hy, 1, '#e0e0f0', '#000000');
-  ctext('SİLAHIN OTOMATİK ATEŞ EDER', hy + 12, 1, '#ffd23c', '#000000');
+  if (touchMode) {
+    ctext('SOL TARAFTA PARMAĞINI SÜRÜKLE: YÜRÜ', hy, 1, '#e0e0f0', '#000000');
+    ctext('SAĞ ALTTAKİ DÜĞME: KALKAN', hy + 12, 1, '#7af0ff', '#000000');
+  } else {
+    ctext('WASD YA DA OK TUŞLARI İLE YÜRÜ', hy, 1, '#e0e0f0', '#000000');
+    ctext('BOŞLUK TUŞU: KALKAN, 10 SN ÜÇLÜ ATIŞ', hy + 12, 1, '#7af0ff', '#000000');
+  }
+  ctext('SİLAHIN OTOMATİK ATEŞ EDER', hy + 24, 1, '#ffd23c', '#000000');
 }
 function drawOver() {
   overlay('rgba(40,0,10,0.64)');
@@ -1227,10 +1392,11 @@ function drawOver() {
   ctext('PUAN: ' + score, y1 + 7 * s1 + 16, s2, '#ffffff', '#000000');
   if (overT > 0.6 && Math.floor(time * 2) % 2 === 0) {
     const s3 = clamp(Math.floor((W - 20) / 144), 1, 2);
-    ctext('R TUŞUNA BAS YA DA TIKLA', y1 + 7 * s1 + 16 + 7 * s2 + 16, s3, '#ffd23c', '#000000');
+    ctext(touchMode ? 'DOKUN: YENİDEN BAŞLA' : 'R TUŞUNA BAS YA DA TIKLA', y1 + 7 * s1 + 16 + 7 * s2 + 16, s3, '#ffd23c', '#000000');
   }
 }
 function draw() {
+  if (needRotate()) { drawRotate(); return; }
   ctx.fillStyle = '#0b0b14'; ctx.fillRect(0, 0, W, H);
   ctx.save();
   if (shakeT > 0) {                                         // sert ve kısa ekran sarsıntısı (tam piksel adımlarıyla)
@@ -1244,24 +1410,41 @@ function draw() {
     overlay(f > 0.6 ? 'rgba(255,255,255,0.7)' : f > 0.3 ? 'rgba(255,70,70,0.4)' : 'rgba(255,70,70,0.18)');
   }
   if (state === 'play' || state === 'over') drawHUD();
+  if (paused && state === 'play') drawPause();
   if (state === 'menu') drawMenu();
   else if (state === 'over') drawOver();
-  drawText(ctx, Snd.isMuted() ? 'M: SES KAPALI' : 'M: SES AÇIK', 8, H - 12, 1, '#c8c8d8', '#000000');
+  if (touchMode) {
+    if (state === 'play') drawTouchUI(); else drawSoundBtn();       // ekrandaki düğmeler yalnızca dokunmatikte
+  } else {
+    if (state === 'play') drawShieldHint();                         // bilgisayarda yalnızca Kalkan göstergesi
+    drawText(ctx, Snd.isMuted() ? 'M: SES KAPALI' : 'M: SES AÇIK', 8, H - 12, 1, '#c8c8d8', '#000000');
+  }
 }
 
 /* =====================================================================
    PENCERE, GİRDİ, DÖNGÜ
    ===================================================================== */
+function computeUI() {                              // ekrandaki düğmelerin yerleri (parmakla basılacak kadar büyük)
+  UI.r = Math.max(14, Math.round(40 / PX));
+  UI.sx = W - UI.r - 16; UI.sy = H - UI.r - 16;
+  UI.bs = Math.max(14, Math.ceil(36 / PX));
+  UI.pause = { x: W - 8 - UI.bs, y: 34, w: UI.bs, h: UI.bs };
+  UI.snd = { x: W - 8 - 2 * UI.bs - 6, y: 34, w: UI.bs, h: UI.bs };
+  UI.joyR = Math.max(16, Math.round(46 / PX));
+}
 function resize() {
   const iw = window.innerWidth, ih = window.innerHeight;
-  PX = Math.max(1, Math.min(Math.round(ih / 190), Math.floor(iw / 240)));
+  if (touchMode && ih > iw) PX = Math.max(1, Math.floor(iw / 180));                  // dikeyde yalnızca "telefonu yatır" ekranı
+  else PX = Math.max(1, Math.min(Math.round(ih / 190), Math.floor(iw / 240)));
   W = Math.ceil(iw / PX); H = Math.ceil(ih / PX);
   canvas.width = W; canvas.height = H;
   canvas.style.width = (W * PX) + 'px'; canvas.style.height = (H * PX) + 'px';
   canvas.style.left = Math.floor((iw - W * PX) / 2) + 'px';
   canvas.style.top = Math.floor((ih - H * PX) / 2) + 'px';
   ctx.imageSmoothingEnabled = false;
+  computeUI();
 }
+function setTouchMode(v) { if (touchMode !== v) { touchMode = v; resize(); } }
 const KEYMAP = { ArrowLeft: 'left', KeyA: 'left', ArrowRight: 'right', KeyD: 'right', ArrowUp: 'up', KeyW: 'up', ArrowDown: 'down', KeyS: 'down' };
 window.addEventListener('keydown', function (e) {
   const k = KEYMAP[e.code];
@@ -1269,7 +1452,10 @@ window.addEventListener('keydown', function (e) {
   if (e.code === 'Space' || e.code === 'Enter') e.preventDefault();
   if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
   Snd.init();                                               // sesler ilk tuşla birlikte açılır
+  setTouchMode(false);                                      // klavyeye basıldıysa ekrandaki düğmeler gizlenir
   if (e.code === 'KeyM') { Snd.toggle(); return; }
+  if (e.code === 'KeyP' || e.code === 'Escape') { if (state === 'play') paused = !paused; return; }
+  if (e.code === 'Space' && state === 'play') { activateShield(); return; }          // Kalkan
   if (state === 'menu' && (e.code === 'Enter' || e.code === 'NumpadEnter' || e.code === 'Space')) startGame();
   else if (state === 'over' && overT > 0.5 && (e.code === 'KeyR' || (e.key && e.key.toLowerCase() === 'r'))) startGame();
 });
@@ -1277,7 +1463,10 @@ window.addEventListener('keyup', function (e) {
   const k = KEYMAP[e.code];
   if (k) { keys[k] = false; e.preventDefault(); }
 });
-window.addEventListener('blur', function () { for (const k in keys) keys[k] = false; });
+window.addEventListener('blur', function () { for (const k in keys) keys[k] = false; joy.active = false; joy.ix = 0; joy.iy = 0; });
+document.addEventListener('visibilitychange', function () { if (document.hidden && state === 'play') paused = true; });   // başka uygulamaya geçince duraklar
+window.addEventListener('contextmenu', function (e) { e.preventDefault(); });                                       // uzun basınca menü çıkmasın
+['touchend', 'click'].forEach(function (ev) { window.addEventListener(ev, function () { Snd.init(); }, { passive: true }); });   // iPhone sesi ilk dokunuşla açılır
 function pointerPos(e) {
   const r = canvas.getBoundingClientRect();
   return { x: (e.clientX - r.left) / PX, y: (e.clientY - r.top) / PX };
@@ -1286,14 +1475,35 @@ function overBtn(p) {
   const m = layoutMenu();
   return p.x >= m.bx && p.x <= m.bx + m.bw && p.y >= m.by && p.y <= m.by + m.bh;
 }
+function inRect(p, rc, pad) { return p.x >= rc.x - pad && p.x <= rc.x + rc.w + pad && p.y >= rc.y - pad && p.y <= rc.y + rc.h + pad; }
+function joyUpdate(p) {                             // parmağın joystick merkezine göre yönü
+  const dx = p.x - joy.ox, dy = p.y - joy.oy, d = Math.hypot(dx, dy), R = UI.joyR, k = d > R ? R / d : 1;
+  joy.x = joy.ox + dx * k; joy.y = joy.oy + dy * k;
+  if (d > R * 0.25) { joy.ix = dx / d; joy.iy = dy / d; } else { joy.ix = 0; joy.iy = 0; }
+}
+function joyEnd(e) { if (joy.active && e.pointerId === joy.id) { joy.active = false; joy.ix = 0; joy.iy = 0; } }
 window.addEventListener('pointermove', function (e) {
   hoverBtn = state === 'menu' && overBtn(pointerPos(e));
   canvas.style.cursor = hoverBtn ? 'pointer' : 'default';
+  if (joy.active && e.pointerId === joy.id) joyUpdate(pointerPos(e));
 });
+window.addEventListener('pointerup', joyEnd);
+window.addEventListener('pointercancel', joyEnd);
 window.addEventListener('pointerdown', function (e) {
   Snd.init();
-  if (state === 'menu') { if (overBtn(pointerPos(e))) startGame(); }
-  else if (state === 'over' && overT > 0.5) startGame();
+  if (e.pointerType === 'touch' || e.pointerType === 'pen') setTouchMode(true);
+  if (needRotate()) return;
+  const p = pointerPos(e);
+  if (touchMode && inRect(p, UI.snd, 4)) { Snd.toggle(); return; }                  // ses düğmesi her ekranda çalışır
+  if (state === 'menu') { if (overBtn(p)) startGame(); return; }
+  if (state === 'over') { if (overT > 0.5) startGame(); return; }
+  if (paused) { paused = false; return; }                                           // duraklatmada herhangi bir dokunuş devam ettirir
+  if (!touchMode) return;
+  if (inRect(p, UI.pause, 4)) { paused = true; return; }
+  if (Math.hypot(p.x - UI.sx, p.y - UI.sy) <= UI.r + 6) { activateShield(); return; }   // Kalkan düğmesi
+  if (!joy.active && p.x < W * 0.5) {                                                // sol yarıda parmağın bastığı yerde joystick belirir
+    joy.active = true; joy.id = e.pointerId; joy.ox = p.x; joy.oy = p.y; joyUpdate(p);
+  }
 });
 window.addEventListener('resize', resize);
 
@@ -1302,6 +1512,18 @@ buildCarBlock();
 bakeMap();
 resize();
 resetGame();
+(function buildIcons() {                            // sekme simgesi ve ana ekran simgesi: büyütülmüş Rambo (kodla çizilir)
+  try {
+    const c = makeCanvas(64, 64), g = c.getContext('2d');
+    g.imageSmoothingEnabled = false;
+    g.fillStyle = '#1b2a1b'; g.fillRect(0, 0, 64, 64);
+    g.fillStyle = '#3f8f3f'; g.fillRect(0, 52, 64, 12);
+    g.drawImage(SPR_PLAYER.down[0], 0, 0, 16, 16, 0, 0, 64, 64);
+    const url = c.toDataURL('image/png');
+    document.getElementById('ico').href = url;
+    document.getElementById('ico2').href = url;
+  } catch (e) { /* simge çizilemezse sekme adı yine görünür */ }
+}());
 let lastT = performance.now();
 function frame(now) {
   requestAnimationFrame(frame);
